@@ -23,20 +23,20 @@ Generate a **brag summary** from your Slack participation over a set period and 
 ### 3. Caching
 
 - With **`BRAG_CACHE=1`** (or `true`), fetched snippets are stored on disk in **`.brag-cache/`**.
-- **Cache key** = hash of `userId`, week start, week end, and `maxSnippets`, so the same calendar week always reuses the same cache entry.
-- **Stable weeks**: The app splits the date range into **Monday–Sunday calendar weeks**. So whether you use `--last 30d` or `--since` / `--until`, the same week (e.g. 2026-02-10–16) always has the same boundaries and thus the same cache key. Re-runs for overlapping periods hit the cache and only re-run the summarize/merge step.
+- **Cache key** = hash of `userId`, month start, month end, and `maxSnippets`, so the same calendar month always reuses the same cache entry.
+- **Stable months**: The app splits the date range into **calendar months** (1st–last day). The same month always has the same boundaries and cache key whether you use `--last` or `--since` / `--until`.
 - Use **`--no-cache`** to force a fresh fetch from Slack.
 
-### 4. Summarize and merge
+### 4. Summarize and combine
 
-- The period is split into **full calendar weeks** (Mon–Sun). For each week with snippets, the app calls Gemini to produce a **weekly brag summary** (no “Conversations analyzed” section at this stage).
-- A final **merge** call combines all weekly summaries into one narrative without omitting content, so you get a single coherent doc.
+- The period is split into **calendar months**. For each month with snippets, the app calls Gemini to produce a **monthly brag summary** (with metrics, observability work, and operational detail preserved).
+- Monthly summaries are **concatenated** into one document (one `## Month Year` section per month)—there is no LLM merge step, so details like Datadog monitor normalization are not compressed away.
 - Output is Markdown (and optionally a “Conversations analyzed” section with channel list and Slack links if you pass **`--sources`**).
 
 ## Main libraries
 
 - **[@slack/web-api](https://github.com/slackapi/node-slack-sdk)** – Official Slack Node SDK. Used for authenticated API calls: `search.messages` (find your messages), `conversations.replies` (thread context), `conversations.history` (channel context), `users.info` / `users.lookupByEmail`, and `auth.test` (resolve current user and workspace URL).
-- **[@google/genai](https://github.com/google/generative-ai-js)** – Google Gemini API client. Used to generate the brag summary from conversation snippets (per-week summaries and the final merge) with configurable model (default `gemini-2.0-flash`), temperature, and max output tokens.
+- **[@google/genai](https://github.com/google/generative-ai-js)** – Google Gemini API client. Used to generate monthly brag summaries from conversation snippets with configurable model (default `gemini-2.0-flash`), temperature, and max output tokens.
 - **[commander](https://github.com/tj/commander.js)** – CLI framework. Parses `--since`, `--until`, `--last`, `--output`, `--lang`, `--no-cache`, `--sources`, `--stdout`, and `--format` and runs the main workflow.
 
 The app is written in **TypeScript** and runs as ESM (`"type": "module"`).

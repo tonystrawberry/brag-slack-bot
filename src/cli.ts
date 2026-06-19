@@ -3,7 +3,7 @@ import { program } from "commander";
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { createSlackClient, resolveCurrentUser, fetchConversationSnippets } from "./slack.js";
-import { generateBragSummary, mergeWeeklySummaries, buildSourcesSection } from "./summarize.js";
+import { generateBragSummary, combineMonthlySummaries, buildSourcesSection } from "./summarize.js";
 import type { ConversationSnippet } from "./types.js";
 
 /**
@@ -46,49 +46,42 @@ function parseDates(sinceStr: string, untilStr: string): { since: Date; until: D
   return { since, until };
 }
 
-/** Monday = 1 in JS getDay(); days back to reach Monday. */
-const MONDAY_GET_DAY = 1;
-
 /**
- * Returns Monday 00:00:00 of the calendar week containing the given date (ISO week: Mon–Sun).
- * @param date - Any date in the week.
- * @returns New Date set to that week's Monday at midnight (local time).
- */
-function getMondayOnOrBefore(date: Date): Date {
-  const d = new Date(date);
-  d.setHours(0, 0, 0, 0);
-  const day = d.getDay(); // 0 Sun .. 6 Sat
-  const daysToMonday = day === 0 ? 6 : day - MONDAY_GET_DAY;
-  d.setDate(d.getDate() - daysToMonday);
-  return d;
-}
-
-/**
- * Splits a date range into full calendar weeks (Monday–Sunday). Same week always has the same start/end so cache keys are stable regardless of --last vs --since/--until.
+ * Splits a date range into full calendar months (1st 00:00:00 – last day 23:59:59). Same month always has the same start/end for stable cache keys.
  * @param since - Start of the requested range.
  * @param until - End of the requested range.
- * @returns Array of { start, end } for each week that overlaps [since, until]; each start is Monday 00:00:00, each end is Sunday 23:59:59.
+ * @returns Array of { start, end, label } for each month that overlaps [since, until].
  */
-function getWeekBoundaries(since: Date, until: Date): Array<{ start: Date; end: Date }> {
-  const weeks: Array<{ start: Date; end: Date }> = [];
+function getMonthBoundaries(
+  since: Date,
+  until: Date
+): Array<{ start: Date; end: Date; label: string }> {
+  const months: Array<{ start: Date; end: Date; label: string }> = [];
   const sinceDay = new Date(since);
   sinceDay.setHours(0, 0, 0, 0);
   const untilEnd = new Date(until);
   untilEnd.setHours(23, 59, 59, 999);
 
-  let weekStart = getMondayOnOrBefore(sinceDay);
-  while (weekStart <= untilEnd) {
-    const weekEnd = new Date(weekStart);
-    weekEnd.setDate(weekEnd.getDate() + 6);
-    weekEnd.setHours(23, 59, 59, 999);
-    if (weekEnd < sinceDay) {
-      weekStart.setDate(weekStart.getDate() + 7);
-      continue;
+  let y = sinceDay.getFullYear();
+  let m = sinceDay.getMonth();
+  while (true) {
+    const monthStart = new Date(y, m, 1, 0, 0, 0, 0);
+    const monthEnd = new Date(y, m + 1, 0, 23, 59, 59, 999);
+    if (monthStart > untilEnd) break;
+    if (monthEnd >= sinceDay) {
+      months.push({
+        start: monthStart,
+        end: monthEnd,
+        label: monthStart.toLocaleString("en-US", { month: "long", year: "numeric" }),
+      });
     }
-    weeks.push({ start: new Date(weekStart), end: weekEnd });
-    weekStart.setDate(weekStart.getDate() + 7);
+    m++;
+    if (m > 11) {
+      m = 0;
+      y++;
+    }
   }
-  return weeks;
+  return months;
 }
 
 /**
@@ -159,49 +152,42 @@ program
 
     const lang = (opts.lang ?? process.env.BRAG_LANG ?? "en").toLowerCase();
 
-    const weeks = getWeekBoundaries(since, until);
-    console.error(`Splitting period into ${weeks.length} week(s). Summarizing each week, then merging.`);
+    const months = getMonthBoundaries(since, until);
+    console.error(`Splitting period into ${months.length} month(s). Summarizing each month.`);
 
     const allSnippets: ConversationSnippet[] = [];
-    const weeklySummaries: string[] = [];
+    const monthlySummaries: Array<{ label: string; summary: string }> = [];
 
-    for (let i = 0; i < weeks.length; i++) {
-      const { start: weekStart, end: weekEnd } = weeks[i]!;
-      const weekLabel = `${weekStart.toISOString().slice(0, 10)} to ${weekEnd.toISOString().slice(0, 10)}`;
-      console.error(`\n--- Week ${i + 1}/${weeks.length}: ${weekLabel} ---`);
-      const snippets = await fetchConversationSnippets(client, { ...slackOptions, since: weekStart, until: weekEnd });
+    for (let i = 0; i < months.length; i++) {
+      const { start: monthStart, end: monthEnd, label } = months[i]!;
+      const monthRange = `${monthStart.toISOString().slice(0, 10)} to ${monthEnd.toISOString().slice(0, 10)}`;
+      console.error(`\n--- Month ${i + 1}/${months.length}: ${label} (${monthRange}) ---`);
+      const snippets = await fetchConversationSnippets(client, { ...slackOptions, since: monthStart, until: monthEnd });
       allSnippets.push(...snippets);
       if (snippets.length > 0) {
-        console.error(`Summarizing week ${i + 1} (${snippets.length} snippet(s))...`);
-        const weekSummary = await generateBragSummary(snippets, weekStart, weekEnd, {
+        console.error(`Summarizing ${label} (${snippets.length} snippet(s))...`);
+        const monthSummary = await generateBragSummary(snippets, monthStart, monthEnd, {
           omitSources: true,
           language: lang,
+          periodLabel: label,
         });
-        weeklySummaries.push(weekSummary);
+        monthlySummaries.push({ label, summary: monthSummary });
       } else {
         const noMessages =
           lang === "ja"
-            ? "この週にSlackメッセージは見つかりませんでした。"
-            : "No Slack messages found for this week.";
-        weeklySummaries.push(`# Week ${i + 1} (${weekLabel})\n\n${noMessages}`);
+            ? "この月にSlackメッセージは見つかりませんでした。"
+            : "No Slack messages found for this month.";
+        monthlySummaries.push({ label, summary: noMessages });
       }
     }
 
     const channelNames = [...new Set(allSnippets.map((s) => s.channel_name))].sort();
     console.error(`\nAnalyzed channels (${channelNames.length}): ${channelNames.join(", ")}`);
-    console.error(`Total snippet(s): ${allSnippets.length}. Merging ${weeklySummaries.length} weekly summaries...`);
+    console.error(`Total snippet(s): ${allSnippets.length}. Combining ${monthlySummaries.length} monthly summaries...`);
 
-    let markdown: string;
-    if (weeklySummaries.length === 1) {
-      markdown = weeklySummaries[0]!;
-      if (opts.sources && allSnippets.length > 0) {
-        markdown = `${markdown}\n\n---\n\n${buildSourcesSection(allSnippets, lang)}`;
-      }
-    } else {
-      markdown = await mergeWeeklySummaries(weeklySummaries, since, until, lang);
-      if (opts.sources && allSnippets.length > 0) {
-        markdown = `${markdown}\n\n---\n\n${buildSourcesSection(allSnippets, lang)}`;
-      }
+    let markdown = combineMonthlySummaries(monthlySummaries, since, until, lang);
+    if (opts.sources && allSnippets.length > 0) {
+      markdown = `${markdown}\n\n---\n\n${buildSourcesSection(allSnippets, lang)}`;
     }
 
     if (opts.stdout) {
